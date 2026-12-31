@@ -12,17 +12,35 @@ android {
         applicationId = "com.ideagram.autoreact"
         minSdk = 26
         targetSdk = 35
-        versionCode = 1
-        versionName = "1.0.0"
+        versionCode = 2
+        versionName = "1.1.0"
 
         ndk {
             abiFilters += listOf("arm64-v8a")
         }
     }
 
+    signingConfigs {
+        create("release") {
+            val ks = file("release.keystore")
+            if (ks.exists()) {
+                storeFile = ks
+                storePassword = System.getenv("KS_PASS") ?: "autoreact2026"
+                keyAlias = System.getenv("KEY_ALIAS") ?: "autoreact"
+                keyPassword = System.getenv("KEY_PASS") ?: "autoreact2026"
+            }
+        }
+    }
+
     buildTypes {
         release {
             isMinifyEnabled = false
+            isShrinkResources = false
+            signingConfig = if (file("release.keystore").exists()) {
+                signingConfigs.getByName("release")
+            } else {
+                signingConfigs.getByName("debug")
+            }
             proguardFiles(
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro"
@@ -51,7 +69,8 @@ android {
             excludes += "/META-INF/{AL2.0,LGPL2.1}"
         }
         jniLibs {
-            useLegacyPackaging = true
+            // REQUIRED for Android 15 & Android 16 16KB page-size alignment!
+            useLegacyPackaging = false
         }
     }
 }
@@ -68,6 +87,10 @@ dependencies {
     implementation("androidx.compose.material:material-icons-extended")
 
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.8.1")
+
+    // Native hardware video playback for Live Preview Stage
+    implementation("androidx.media3:media3-exoplayer:1.4.1")
+    implementation("androidx.media3:media3-ui:1.4.1")
 
     // Actively maintained FFmpegKit fork (SDK 35 + 16KB aligned, libx264 + h264_mediacodec)
     implementation("dev.ffmpegkit-maintained:ffmpeg-kit-full-gpl:6.0.3")

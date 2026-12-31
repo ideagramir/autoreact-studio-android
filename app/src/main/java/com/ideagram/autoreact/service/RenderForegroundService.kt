@@ -3,10 +3,12 @@ package com.ideagram.autoreact.service
 import android.app.*
 import android.content.Context
 import android.content.Intent
+import android.content.pm.ServiceInfo
 import android.os.Build
 import android.os.IBinder
 import android.os.PowerManager
 import androidx.core.app.NotificationCompat
+import androidx.core.app.ServiceCompat
 import com.ideagram.autoreact.MainActivity
 import com.ideagram.autoreact.engine.RenderEngine
 import com.ideagram.autoreact.model.RenderJobRequest
@@ -28,86 +30,81 @@ class RenderForegroundService : Service() {
         @Volatile
         var pendingJob: RenderJobRequest? = null
 
+        @Volatile
+        private var fallbackEngine: RenderEngine? = null
+        private val fallbackScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+
         private val _progress = MutableStateFlow(RenderProgressState())
         val progress: StateFlow<RenderProgressState> = _progress.asStateFlow()
 
         fun startRender(context: Context, job: RenderJobRequest) {
             pendingJob = job
-            val intent = Intent(context, RenderForegroundService::class.java).apply {
+            val appCtx = context.applicationContext
+            val intent = Intent(appCtx, RenderForegroundService::class.java).apply {
                 action = ACTION_START
             }
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                context.startForegroundService(intent)
-            } else {
-                context.startService(intent)
+            try {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                    appCtx.startForegroundService(intent)
+                } else {
+                    appCtx.startService(intent)
+                }
+            } catch (t: Throwable) {
+                // OEM Android 12+ fallback: run directly in background coroutine instead of crashing!
+                pendingJob = null
+                runFallbackInProcess(appCtx, job, "سرویس پس‌زمینه محدود شد (${t.javaClass.simpleName}) — اجرا در حالت مستقیم")
             }
         }
 
         fun cancelRender(context: Context) {
-            val intent = Intent(context, RenderForegroundService::class.java).apply {
-                action = ACTION_CANCEL
-            }
-            context.startService(intent)
-        }
-    }
-
-    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
-    private var activeEngine: RenderEngine? = null
-    private var wakeLock: PowerManager.WakeLock? = null
-
-    override fun onBind(intent: Intent?): IBinder? = null
-
-    override fun onCreate() {
-        super.onCreate()
-        createChannel()
-    }
-
-    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        when (intent?.action) {
-            ACTION_CANCEL -> {
-                activeEngine?.cancel()
-                appendLog("⛔ درخواست لغو رندر ثبت شد...")
-                return START_NOT_STICKY
-            }
-            ACTION_START -> {
-                val job = pendingJob ?: return START_NOT_STICKY
-                pendingJob = null
-                startForeground(NOTIF_ID, buildNotification("در حال آماده‌سازی رندر...", 0))
-                acquireWakeLock()
-                runRenderJob(job)
-            }
-        }
-        return START_NOT_STICKY
-    }
-
-    private fun runRenderJob(job: RenderJobRequest) {
-        _progress.value = RenderProgressState(
-            isRunning = true,
-            progressPct = 0,
-            statusText = "در حال شروع موتور FFmpeg...",
-            logs = listOf("🚀 شروع صف رندر (${job.targets.size} خروجی)")
-        )
-
-        val engine = RenderEngine(
-            context = applicationContext,
-            onProgress = { pct, status, detail, segIdx, segTotal ->
-                _progress.update {
-                    it.copy(
-                        isRunning = true,
-                        progressPct = pct,
-                        statusText = status,
-                        detailText = detail,
-                        currentSegment = segIdx,
-                        totalSegments = segTotal
-                    )
+            fallbackEngine?.cancel()
+            try {
+                val intent = Intent(context.applicationContext, RenderForegroundService::class.java).apply {
+                    action = ACTION_CANCEL
                 }
-                updateNotification(status, pct)
-            },
-            onLog = { msg -> appendLog(msg) }
-        )
-        activeEngine = engine
+                context.applicationContext.startService(intent)
+            } catch (_: Throwable) {}
+        }
 
-        scope.launch {
+        private fun appendLogShared(line: String) {
+            _progress.update { st -> st.copy(logs = (st.logs + line).takeLast(150)) }
+        }
+
+        private fun runFallbackInProcess(appCtx: Context, job: RenderJobRequest, reason: String) {
+            _progress.value = RenderProgressState(
+                isRunning = true,
+                progressPct = 0,
+                statusText = "در حال شروع موتور FFmpeg...",
+                logs = listOf("⚠️ $reason", "🚀 شروع صف رندر (${job.targets.size} خروجی)")
+            )
+            val engine = RenderEngine(
+                context = appCtx,
+                onProgress = { pct, status, detail, segIdx, segTotal ->
+                    _progress.update {
+                        it.copy(
+                            isRunning = true,
+                            progressPct = pct,
+                            statusText = status,
+                            detailText = detail,
+                            currentSegment = segIdx,
+                            totalSegments = segTotal
+                        )
+                    }
+                },
+                onLog = { appendLogShared(it) }
+            )
+            fallbackEngine = engine
+            fallbackScope.launch {
+                executeJobSafe(engine, job, onNotify = { _, _ -> })
+                fallbackEngine = null
+            }
+        }
+
+        internal fun executeJobSafe(
+            engine: RenderEngine,
+            job: RenderJobRequest,
+            onNotify: (String, Int) -> Unit
+        ) {
             try {
                 var lastUri = _progress.value.lastOutputUri
                 var lastName = _progress.value.lastOutputName
@@ -115,7 +112,7 @@ class RenderForegroundService : Service() {
 
                 for ((ti, target) in job.targets.withIndex()) {
                     if (job.targets.size > 1) {
-                        appendLog("=== خروجی ${ti + 1} از ${job.targets.size}: ${target.title} ===")
+                        appendLogShared("=== خروجی ${ti + 1} از ${job.targets.size}: ${target.title} ===")
                     }
                     val (uri, sizeMb) = engine.renderTarget(
                         target = target,
@@ -143,10 +140,10 @@ class RenderForegroundService : Service() {
                         errorMessage = null
                     )
                 }
-                updateNotification("✅ رندر کامل شد: ${lastName ?: "MP4"}", 100)
-            } catch (e: Exception) {
-                val msg = e.message ?: "خطای ناشناخته در رندر"
-                appendLog("❌ $msg")
+                onNotify("✅ رندر کامل شد: ${lastName ?: "MP4"}", 100)
+            } catch (t: Throwable) {
+                val msg = "${t.javaClass.simpleName}: ${t.message ?: "خطای ناشناخته در رندر"}"
+                appendLogShared("❌ $msg")
                 _progress.update {
                     it.copy(
                         isRunning = false,
@@ -154,24 +151,96 @@ class RenderForegroundService : Service() {
                         errorMessage = msg
                     )
                 }
-            } finally {
-                releaseWakeLock()
-                stopForeground(STOP_FOREGROUND_DETACH)
-                stopSelf()
             }
         }
     }
 
-    private fun appendLog(line: String) {
-        _progress.update { state ->
-            state.copy(logs = (state.logs + line).takeLast(120))
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private var activeEngine: RenderEngine? = null
+    private var wakeLock: PowerManager.WakeLock? = null
+
+    override fun onBind(intent: Intent?): IBinder? = null
+
+    override fun onCreate() {
+        super.onCreate()
+        runCatching { createChannel() }
+    }
+
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        try {
+            when (intent?.action) {
+                ACTION_CANCEL -> {
+                    activeEngine?.cancel()
+                    appendLogShared("⛔ درخواست لغو رندر ثبت شد...")
+                    return START_NOT_STICKY
+                }
+                ACTION_START -> {
+                    val job = pendingJob ?: return START_NOT_STICKY
+                    pendingJob = null
+                    try {
+                        val notif = buildNotification("در حال آماده‌سازی رندر...", 0)
+                        val fgsType = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                            ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC
+                        } else 0
+                        ServiceCompat.startForeground(this, NOTIF_ID, notif, fgsType)
+                    } catch (t: Throwable) {
+                        appendLogShared("⚠️ نوتیفیکیشن پس‌زمینه: ${t.message}")
+                    }
+                    runCatching { acquireWakeLock() }
+                    runRenderJob(job)
+                }
+            }
+        } catch (t: Throwable) {
+            val msg = "ServiceError (${t.javaClass.simpleName}): ${t.message}"
+            appendLogShared("❌ $msg")
+            _progress.update { it.copy(isRunning = false, statusText = "❌ خطای سرویس", errorMessage = msg) }
+            stopSelf()
+        }
+        return START_NOT_STICKY
+    }
+
+    private fun runRenderJob(job: RenderJobRequest) {
+        _progress.value = RenderProgressState(
+            isRunning = true,
+            progressPct = 0,
+            statusText = "در حال شروع موتور FFmpeg...",
+            logs = listOf("🚀 شروع صف رندر (${job.targets.size} خروجی)")
+        )
+
+        val engine = RenderEngine(
+            context = applicationContext,
+            onProgress = { pct, status, detail, segIdx, segTotal ->
+                _progress.update {
+                    it.copy(
+                        isRunning = true,
+                        progressPct = pct,
+                        statusText = status,
+                        detailText = detail,
+                        currentSegment = segIdx,
+                        totalSegments = segTotal
+                    )
+                }
+                runCatching { updateNotification(status, pct) }
+            },
+            onLog = { msg -> appendLogShared(msg) }
+        )
+        activeEngine = engine
+
+        scope.launch {
+            try {
+                executeJobSafe(engine, job, onNotify = { txt, pct -> runCatching { updateNotification(txt, pct) } })
+            } finally {
+                releaseWakeLock()
+                runCatching { stopForeground(STOP_FOREGROUND_DETACH) }
+                stopSelf()
+            }
         }
     }
 
     private fun acquireWakeLock() {
         val pm = getSystemService(POWER_SERVICE) as PowerManager
         wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "AutoReact::RenderWakeLock").apply {
-            acquire(3 * 60 * 60 * 1000L) // up to 3 hours
+            acquire(3 * 60 * 60 * 1000L)
         }
     }
 

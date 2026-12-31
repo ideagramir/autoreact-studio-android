@@ -1,6 +1,9 @@
 package com.ideagram.autoreact
 
 import android.Manifest
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
 import android.content.Intent
 import android.net.Uri
 import android.os.Build
@@ -15,7 +18,6 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.*
@@ -35,6 +37,7 @@ import com.ideagram.autoreact.engine.OutfitStore
 import com.ideagram.autoreact.engine.PackLoader
 import com.ideagram.autoreact.model.*
 import com.ideagram.autoreact.service.RenderForegroundService
+import com.ideagram.autoreact.ui.LivePreviewStage
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -55,7 +58,7 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), 101)
+            runCatching { requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), 101) }
         }
         setContent {
             CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Rtl) {
@@ -103,6 +106,9 @@ fun AutoReactApp() {
     var settings by remember { mutableStateOf(RenderSettings()) }
     var loadingPack by remember { mutableStateOf(false) }
 
+    var previewTimeSec by remember { mutableDoubleStateOf(0.0) }
+    var previewPlaying by remember { mutableStateOf(false) }
+
     val renderState by RenderForegroundService.progress.collectAsState()
 
     val pickPack = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
@@ -113,13 +119,15 @@ fun AutoReactApp() {
                     val pack = withContext(Dispatchers.IO) { PackLoader.loadPackFromUri(context, uri) }
                     loadedPack = pack
                     selectedTargetId = pack.targets.firstOrNull()?.id ?: "main"
+                    previewTimeSec = 0.0
+                    previewPlaying = false
                     settings = settings.copy(
                         speakerNameOverride = pack.speakerName,
                         sourceCreditOverride = pack.sourceCredit,
                         channelNameOverride = pack.channelName
                     )
                     Toast.makeText(context, "✅ پک با ${pack.readyAudioCount}/${pack.talkEntries.size} صوت لود شد", Toast.LENGTH_SHORT).show()
-                } catch (e: Exception) {
+                } catch (e: Throwable) {
                     Toast.makeText(context, "خطا در پک: ${e.message}", Toast.LENGTH_LONG).show()
                 } finally {
                     loadingPack = false
@@ -143,8 +151,7 @@ fun AutoReactApp() {
             runCatching { context.contentResolver.takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION) }
             talkUriOrPath = uri.toString()
             activeOutfitId = null
-            val name = PackLoader.getDisplayName(context, uri)
-            talkInfo = "✅ $name"
+            talkInfo = "✅ ${PackLoader.getDisplayName(context, uri)}"
         }
     }
 
@@ -153,12 +160,18 @@ fun AutoReactApp() {
             runCatching { context.contentResolver.takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION) }
             listenUriOrPath = uri.toString()
             activeOutfitId = null
-            val name = PackLoader.getDisplayName(context, uri)
-            listenInfo = "✅ $name"
+            listenInfo = "✅ ${PackLoader.getDisplayName(context, uri)}"
         }
     }
 
     val activeTarget = loadedPack?.targets?.firstOrNull { it.id == selectedTargetId } ?: loadedPack?.targets?.firstOrNull()
+
+    // Pause live preview whenever leaving Tab 1 or starting render
+    LaunchedEffect(selectedTab, renderState.isRunning) {
+        if (selectedTab != 1 || renderState.isRunning) {
+            previewPlaying = false
+        }
+    }
 
     Scaffold(
         containerColor = BgDark,
@@ -176,8 +189,8 @@ fun AutoReactApp() {
                             Text("AR", color = BgDark, fontWeight = FontWeight.Black, fontSize = 14.sp)
                         }
                         Column {
-                            Text("AutoReact Studio", fontSize = 15.sp, fontWeight = FontWeight.ExtraBold, color = TxtMain)
-                            Text("Native FFmpeg • Zero-RAM", fontSize = 10.sp, color = Gold)
+                            Text("AutoReact Studio v1.1", fontSize = 15.sp, fontWeight = FontWeight.ExtraBold, color = TxtMain)
+                            Text("Native FFmpeg • Live Preview", fontSize = 10.sp, color = Gold)
                         }
                     }
                 },
@@ -211,8 +224,8 @@ fun AutoReactApp() {
                 NavigationBarItem(
                     selected = selectedTab == 1,
                     onClick = { selectedTab = 1 },
-                    icon = { Icon(Icons.Default.Tune, contentDescription = null) },
-                    label = { Text("کادر و تنظیمات", fontWeight = FontWeight.Bold) }
+                    icon = { Icon(Icons.Default.PlayCircle, contentDescription = null) },
+                    label = { Text("پخش و کادر", fontWeight = FontWeight.Bold) }
                 )
                 NavigationBarItem(
                     selected = selectedTab == 2,
@@ -267,14 +280,26 @@ fun AutoReactApp() {
                         if (activeOutfitId == o.id) activeOutfitId = null
                     },
                     onUpdateSettings = { settings = it },
+                    onGoPreview = { selectedTab = 1 },
                     onGoRender = { selectedTab = 2 }
                 )
 
-                1 -> FramingTab(
+                1 -> FramingAndPreviewTab(
                     loadedPack = loadedPack,
                     activeTarget = activeTarget,
+                    guestUri = guestUri,
+                    talkUriOrPath = talkUriOrPath,
+                    listenUriOrPath = listenUriOrPath,
                     settings = settings,
-                    onSelectTarget = { selectedTargetId = it },
+                    previewTimeSec = previewTimeSec,
+                    onPreviewTimeChange = { previewTimeSec = it },
+                    previewPlaying = previewPlaying,
+                    onPlayingChange = { previewPlaying = it },
+                    onSelectTarget = {
+                        selectedTargetId = it
+                        previewTimeSec = 0.0
+                        previewPlaying = false
+                    },
                     onUpdateSettings = { settings = it }
                 )
 
@@ -286,23 +311,37 @@ fun AutoReactApp() {
                     renderState = renderState,
                     onUpdateSettings = { settings = it },
                     onStartRender = { targets, testSec ->
+                        previewPlaying = false
                         if (guestUri == null || targets.isEmpty()) {
                             Toast.makeText(context, "ابتدا پک ZIP و ویدیوی کارشناس را انتخاب کنید", Toast.LENGTH_SHORT).show()
                         } else {
-                            RenderForegroundService.startRender(
-                                context,
-                                RenderJobRequest(
-                                    targets = targets,
-                                    guestUri = guestUri!!,
-                                    talkUriOrPath = talkUriOrPath,
-                                    listenUriOrPath = listenUriOrPath,
-                                    settings = settings,
-                                    maxTestSec = testSec
+                            try {
+                                RenderForegroundService.startRender(
+                                    context,
+                                    RenderJobRequest(
+                                        targets = targets,
+                                        guestUri = guestUri!!,
+                                        talkUriOrPath = talkUriOrPath,
+                                        listenUriOrPath = listenUriOrPath,
+                                        settings = settings,
+                                        maxTestSec = testSec
+                                    )
                                 )
-                            )
+                            } catch (t: Throwable) {
+                                Toast.makeText(context, "خطای شروع رندر: ${t.message}", Toast.LENGTH_LONG).show()
+                            }
                         }
                     },
                     onCancelRender = { RenderForegroundService.cancelRender(context) },
+                    onCopyLog = {
+                        val full = buildString {
+                            if (renderState.errorMessage != null) appendLine("ERROR: ${renderState.errorMessage}")
+                            renderState.logs.forEach { appendLine(it) }
+                        }
+                        val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                        cm.setPrimaryClip(ClipData.newPlainText("AutoReactLog", full))
+                        Toast.makeText(context, "گزارش خطا کپی شد", Toast.LENGTH_SHORT).show()
+                    },
                     onShareOutput = { uri ->
                         val shareIntent = Intent(Intent.ACTION_SEND).apply {
                             type = "video/mp4"
@@ -351,7 +390,7 @@ fun AutoReactApp() {
                             talkUriOrPath = saved.talkFilePath
                             listenUriOrPath = saved.listenFilePath
                             Toast.makeText(context, "✅ ست «${saved.name}» ذخیره شد", Toast.LENGTH_SHORT).show()
-                        } catch (e: Exception) {
+                        } catch (e: Throwable) {
                             Toast.makeText(context, "خطا: ${e.message}", Toast.LENGTH_LONG).show()
                         }
                     }
@@ -385,6 +424,7 @@ private fun InputsTab(
     onSelectOutfit: (SavedOutfit) -> Unit,
     onDeleteOutfit: (SavedOutfit) -> Unit,
     onUpdateSettings: (RenderSettings) -> Unit,
+    onGoPreview: () -> Unit,
     onGoRender: () -> Unit
 ) {
     LazyColumn(
@@ -427,13 +467,19 @@ private fun InputsTab(
 
         if (loadedPack != null && guestUri != null) {
             item {
-                Button(
-                    onClick = onGoRender,
-                    modifier = Modifier.fillMaxWidth().height(50.dp),
-                    colors = ButtonDefaults.buttonColors(containerColor = Gold, contentColor = BgDark),
-                    shape = RoundedCornerShape(12.dp)
-                ) {
-                    Text("🎬 پک و ویدیو آماده است — برو به صفحه رندر ←", fontWeight = FontWeight.ExtraBold)
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+                    Button(
+                        onClick = onGoPreview,
+                        modifier = Modifier.weight(1f).height(48.dp),
+                        colors = ButtonDefaults.buttonColors(containerColor = Blue, contentColor = Color.White),
+                        shape = RoundedCornerShape(12.dp)
+                    ) { Text("▶️ پیش‌نمایش و کادر", fontWeight = FontWeight.ExtraBold, fontSize = 13.sp) }
+                    Button(
+                        onClick = onGoRender,
+                        modifier = Modifier.weight(1f).height(48.dp),
+                        colors = ButtonDefaults.buttonColors(containerColor = Gold, contentColor = BgDark),
+                        shape = RoundedCornerShape(12.dp)
+                    ) { Text("🎬 برو به رندر ←", fontWeight = FontWeight.ExtraBold, fontSize = 13.sp) }
                 }
             }
         }
@@ -518,10 +564,17 @@ private fun InputsTab(
 }
 
 @Composable
-private fun FramingTab(
+private fun FramingAndPreviewTab(
     loadedPack: LoadedPack?,
     activeTarget: RenderTarget?,
+    guestUri: Uri?,
+    talkUriOrPath: String?,
+    listenUriOrPath: String?,
     settings: RenderSettings,
+    previewTimeSec: Double,
+    onPreviewTimeChange: (Double) -> Unit,
+    previewPlaying: Boolean,
+    onPlayingChange: (Boolean) -> Unit,
     onSelectTarget: (String) -> Unit,
     onUpdateSettings: (RenderSettings) -> Unit
 ) {
@@ -529,6 +582,20 @@ private fun FramingTab(
         verticalArrangement = Arrangement.spacedBy(12.dp),
         contentPadding = PaddingValues(vertical = 12.dp)
     ) {
+        item {
+            LivePreviewStage(
+                activeTarget = activeTarget,
+                guestUri = guestUri,
+                talkUriOrPath = talkUriOrPath,
+                listenUriOrPath = listenUriOrPath,
+                settings = settings,
+                previewTimeSec = previewTimeSec,
+                onPreviewTimeChange = onPreviewTimeChange,
+                isPlaying = previewPlaying,
+                onPlayingChange = onPlayingChange
+            )
+        }
+
         if (loadedPack != null && loadedPack.targets.isNotEmpty()) {
             item {
                 SectionCard("🎯 انتخاب خروجی فعال") {
@@ -639,25 +706,34 @@ private fun FramingTab(
 
         if (activeTarget != null) {
             item {
-                SectionCard("📑 بخش‌های تایم‌لاین (${activeTarget.segments.size} بخش — ${TimeFormat.formatSec(activeTarget.totalDurationSec)})") {
-                    activeTarget.segments.take(40).forEach { seg ->
+                SectionCard("📑 بخش‌های تایم‌لاین (برای پرش لمس کنید — ${activeTarget.segments.size} بخش)") {
+                    activeTarget.segments.take(50).forEach { seg ->
                         val tagColor = when (seg.kind) {
                             SegmentKind.TEASER -> Red
                             SegmentKind.TALK -> Gold
                             SegmentKind.SPLIT -> Blue
                         }
-                        Row(
-                            modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp),
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                            verticalAlignment = Alignment.CenterVertically
+                        val isCur = previewTimeSec >= seg.timelineStartSec && previewTimeSec <= seg.timelineEndSec
+                        Surface(
+                            color = if (isCur) Gold.copy(alpha = 0.14f) else Color.Transparent,
+                            shape = RoundedCornerShape(8.dp),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clickable { onPreviewTimeChange(seg.timelineStartSec + 0.05) }
                         ) {
-                            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.weight(1f)) {
-                                Surface(color = tagColor.copy(alpha = 0.18f), shape = RoundedCornerShape(6.dp)) {
-                                    Text(seg.kind.name, color = tagColor, fontSize = 10.sp, fontWeight = FontWeight.Bold, modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp))
+                            Row(
+                                modifier = Modifier.fillMaxWidth().padding(horizontal = 6.dp, vertical = 6.dp),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.weight(1f)) {
+                                    Surface(color = tagColor.copy(alpha = 0.18f), shape = RoundedCornerShape(6.dp)) {
+                                        Text(seg.kind.name, color = tagColor, fontSize = 10.sp, fontWeight = FontWeight.Bold, modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp))
+                                    }
+                                    Text(seg.label, fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
                                 }
-                                Text(seg.label, fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                Text(TimeFormat.formatSec(seg.timelineStartSec), fontSize = 11.sp, color = TxtMuted)
                             }
-                            Text(TimeFormat.formatSec(seg.durationSec), fontSize = 11.sp, color = TxtMuted)
                         }
                     }
                 }
@@ -676,6 +752,7 @@ private fun RenderTab(
     onUpdateSettings: (RenderSettings) -> Unit,
     onStartRender: (List<RenderTarget>, Double?) -> Unit,
     onCancelRender: () -> Unit,
+    onCopyLog: () -> Unit,
     onShareOutput: (Uri) -> Unit,
     onPlayOutput: (Uri) -> Unit
 ) {
@@ -709,7 +786,13 @@ private fun RenderTab(
             SectionCard("🎬 کنترل رندر (قابل اجرا در پس‌زمینه)") {
                 if (renderState.errorMessage != null) {
                     Surface(color = Red.copy(alpha = 0.15f), shape = RoundedCornerShape(10.dp), modifier = Modifier.fillMaxWidth().padding(bottom = 10.dp)) {
-                        Text("❌ ${renderState.errorMessage}", color = Color(0xFFFECACA), fontSize = 12.sp, modifier = Modifier.padding(10.dp))
+                        Column(modifier = Modifier.padding(10.dp)) {
+                            Text("❌ ${renderState.errorMessage}", color = Color(0xFFFECACA), fontSize = 12.sp)
+                            Spacer(Modifier.height(6.dp))
+                            OutlinedButton(onClick = onCopyLog, border = BorderStroke(1.dp, Red)) {
+                                Text("📋 کپی گزارش خطا", color = Color(0xFFFECACA), fontSize = 11.5.sp)
+                            }
+                        }
                     }
                 }
 
@@ -798,10 +881,14 @@ private fun RenderTab(
                 SectionCard("🖥️ گزارش فنی موتور FFmpeg") {
                     Surface(color = Color(0xFF04070D), shape = RoundedCornerShape(8.dp), modifier = Modifier.fillMaxWidth()) {
                         Column(modifier = Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(3.dp)) {
-                            renderState.logs.takeLast(18).forEach { line ->
+                            renderState.logs.takeLast(20).forEach { line ->
                                 Text(line, fontSize = 10.5.sp, color = Color(0xFF93C5FD))
                             }
                         }
+                    }
+                    Spacer(Modifier.height(6.dp))
+                    OutlinedButton(onClick = onCopyLog, border = BorderStroke(1.dp, BorderDark)) {
+                        Text("📋 کپی گزارش", color = TxtMuted, fontSize = 11.5.sp)
                     }
                 }
             }
