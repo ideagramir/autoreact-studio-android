@@ -189,7 +189,7 @@ fun AutoReactApp() {
                             Text("AR", color = BgDark, fontWeight = FontWeight.Black, fontSize = 14.sp)
                         }
                         Column {
-                            Text("AutoReact Studio v1.1", fontSize = 15.sp, fontWeight = FontWeight.ExtraBold, color = TxtMain)
+                            Text("AutoReact Studio v1.2", fontSize = 15.sp, fontWeight = FontWeight.ExtraBold, color = TxtMain)
                             Text("Native FFmpeg • Live Preview", fontSize = 10.sp, color = Gold)
                         }
                     }

@@ -142,7 +142,8 @@ class RenderForegroundService : Service() {
                 }
                 onNotify("✅ رندر کامل شد: ${lastName ?: "MP4"}", 100)
             } catch (t: Throwable) {
-                val msg = "${t.javaClass.simpleName}: ${t.message ?: "خطای ناشناخته در رندر"}"
+                val causeTxt = t.cause?.let { " | Cause: ${it.javaClass.simpleName}: ${it.message}" } ?: ""
+                val msg = "${t.javaClass.simpleName}: ${t.message ?: "خطای ناشناخته در رندر"}$causeTxt"
                 appendLogShared("❌ $msg")
                 _progress.update {
                     it.copy(

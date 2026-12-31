@@ -12,8 +12,8 @@ android {
         applicationId = "com.ideagram.autoreact"
         minSdk = 26
         targetSdk = 35
-        versionCode = 2
-        versionName = "1.1.0"
+        versionCode = 3
+        versionName = "1.2.0"
 
         ndk {
             abiFilters += listOf("arm64-v8a")
@@ -93,5 +93,6 @@ dependencies {
     implementation("androidx.media3:media3-ui:1.4.1")
 
     // Actively maintained FFmpegKit fork (SDK 35 + 16KB aligned, libx264 + h264_mediacodec)
-    implementation("dev.ffmpegkit-maintained:ffmpeg-kit-full-gpl:6.0.3")
+    implementation("dev.ffmpegkit-maintained:ffmpeg-kit-full-gpl:8.1.9")
+    implementation("com.arthenica:smart-exception-java:0.2.1")
 }
