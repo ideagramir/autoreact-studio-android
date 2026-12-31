@@ -35,6 +35,21 @@ class RenderEngine(
         }
     }
 
+    private fun stageShortHostFile(uriOrPath: String?, dest: File): String? {
+        if (uriOrPath.isNullOrBlank()) return null
+        if (!uriOrPath.startsWith("content://")) {
+            return if (File(uriOrPath).exists()) uriOrPath else null
+        }
+        return try {
+            context.contentResolver.openInputStream(Uri.parse(uriOrPath))?.use { inp ->
+                dest.outputStream().use { out -> inp.copyTo(out, 64 * 1024) }
+            }
+            if (dest.exists() && dest.length() > 1024) dest.absolutePath else uriOrPath
+        } catch (_: Throwable) {
+            uriOrPath
+        }
+    }
+
     fun renderTarget(
         target: RenderTarget,
         guestUri: Uri,
@@ -67,6 +82,9 @@ class RenderEngine(
 
             onLog("شروع رندر نیتیو FFmpeg: $outName (${TimeFormat.formatSec(totalDur)} • ${segments.size} بخش)")
 
+            val localTalkPath = stageShortHostFile(talkUriOrPath, File(jobDir, "host_talk.mp4"))
+            val localListenPath = stageShortHostFile(listenUriOrPath, File(jobDir, "host_listen.mp4"))
+
             val sfxCache = File(context.cacheDir, "sfx_cache").apply { mkdirs() }
             val sfxTeaserFile = SfxGenerator.ensureSfxWav(sfxCache, settings.sfxTeaser)
             val sfxCutFile = SfxGenerator.ensureSfxWav(sfxCache, settings.sfxCut)
@@ -97,14 +115,14 @@ class RenderEngine(
                 val statusLabel = "رندر بخش ${idx + 1} از ${segments.size} (${seg.kind.name})"
                 onLog("▶ $statusLabel — ${String.format(Locale.US, "%.1fs", seg.durationSec)}")
 
-                val ok = renderSingleSegment(
+                val segErr = renderSingleSegment(
                     seg = seg,
                     segOut = segOut,
                     overlayPng = overlayPng,
                     sfxFile = sfxFile,
                     guestUri = guestUri,
-                    talkUriOrPath = talkUriOrPath,
-                    listenUriOrPath = listenUriOrPath,
+                    talkUriOrPath = localTalkPath,
+                    listenUriOrPath = localListenPath,
                     lastGuestSnapFile = lastGuestSnapFile,
                     settings = settings,
                     W = W, H = H, fps = fps,
@@ -121,9 +139,9 @@ class RenderEngine(
                         )
                     }
                 )
-                if (!ok) {
+                if (segErr != null) {
                     if (cancelled) throw IllegalStateException("رندر لغو شد.")
-                    throw IllegalStateException("خطا در رندر بخش ${idx + 1} (${seg.label})")
+                    throw IllegalStateException("خطا در رندر بخش ${idx + 1} (${seg.label}): $segErr")
                 }
 
                 // Capture frame snapshot from guest for next Talk PiP
@@ -195,7 +213,7 @@ class RenderEngine(
         W: Int, H: Int, fps: Int,
         vBitrate: String, aBitrate: String,
         onSegProgress: (Double) -> Unit
-    ): Boolean {
+    ): String? {
         val encoders = if (settings.useHardwareEncoder) {
             listOf(
                 listOf("-c:v", "h264_mediacodec", "-b:v", vBitrate),
@@ -211,8 +229,9 @@ class RenderEngine(
             onSegProgress(frac)
         }
 
+        var finalErr = "FFmpeg failed"
         for ((attempt, vCodecArgs) in encoders.withIndex()) {
-            if (cancelled) return false
+            if (cancelled) return "cancelled"
             val args = buildSegmentArgs(
                 seg, segOut, overlayPng, sfxFile,
                 guestUri, talkUriOrPath, listenUriOrPath, lastGuestSnapFile,
@@ -221,16 +240,22 @@ class RenderEngine(
             val session = FFmpegKit.executeWithArguments(args)
             if (ReturnCode.isSuccess(session.returnCode) && segOut.exists() && segOut.length() > 1024) {
                 onSegProgress(1.0)
-                return true
+                return null
             }
-            val lastErrTail = session.output?.takeLast(240) ?: "unknown error"
+            val errLines = (session.output ?: "")
+                .lines()
+                .filter { it.isNotBlank() }
+                .takeLast(6)
+                .joinToString(" | ")
+                .ifBlank { session.failStackTrace?.take(220) ?: "rc=${session.returnCode}" }
+            finalErr = errLines.takeLast(320)
             if (attempt == 0 && encoders.size > 1) {
                 onLog("⚠️ انکدر سخت‌افزاری پشتیبانی نشد، سوییچ خودکار به libx264...")
             } else {
-                onLog("❌ FFmpeg error: $lastErrTail")
+                onLog("❌ FFmpeg error: $finalErr")
             }
         }
-        return false
+        return finalErr
     }
 
     private fun buildSegmentArgs(
@@ -262,7 +287,7 @@ class RenderEngine(
                 val lIn = resolveInputForFfmpeg(listenUriOrPath!!)
                 args.addAll(listOf("-stream_loop", "-1", "-t", dur, "-i", lIn))
             } else {
-                args.addAll(listOf("-f", "lavfi", "-t", dur, "-i", "color=c=#0f172a:s=${hBox.w}x${hBox.h}:r=$fps"))
+                args.addAll(listOf("-f", "lavfi", "-t", dur, "-i", "color=c=0x0f172a:s=${hBox.w}x${hBox.h}:r=$fps"))
             }
             // 2: Overlay PNG
             args.addAll(listOf("-i", overlayPng.absolutePath))
@@ -280,12 +305,12 @@ class RenderEngine(
             } else ""
             val hFlip = if (settings.mirrorHost) ",hflip" else ""
 
-            fc.append("color=c=#070b14:s=${W}x${H}:r=$fps:d=$dur[bg];")
+            fc.append("color=c=0x070b14:s=${W}x${H}:r=$fps:d=$dur[bg];")
             fc.append("[0:v]${cropFilter}scale=${gBox.w}:${gBox.h}:force_original_aspect_ratio=increase,crop=${gBox.w}:${gBox.h},fps=$fps${bwFilter},setsar=1[gv];")
             fc.append("[1:v]scale=${hBox.w}:${hBox.h}:force_original_aspect_ratio=increase,crop=${hBox.w}:${hBox.h},fps=$fps${hFlip}${bwFilter},setsar=1[hv];")
-            fc.append("[bg][gv]overlay=${gBox.x}:${gBox.y}:shortest=1[b1];")
-            fc.append("[b1][hv]overlay=${hBox.x}:${hBox.y}:shortest=1[b2];")
-            fc.append("[b2][2:v]overlay=0:0:shortest=1,format=yuv420p[vout];")
+            fc.append("[bg][gv]overlay=${gBox.x}:${gBox.y}:eof_action=repeat[b1];")
+            fc.append("[b1][hv]overlay=${hBox.x}:${hBox.y}:eof_action=repeat[b2];")
+            fc.append("[b2][2:v]overlay=0:0:eof_action=repeat,format=yuv420p[vout];")
 
             val gVol = fmtD(settings.guestVolume.toDouble())
             val fadeOutSt = fmtD((seg.durationSec - 0.015).coerceAtLeast(0.0))
@@ -305,7 +330,7 @@ class RenderEngine(
                 val tIn = resolveInputForFfmpeg(talkUriOrPath!!)
                 args.addAll(listOf("-stream_loop", "-1", "-t", dur, "-i", tIn))
             } else {
-                args.addAll(listOf("-f", "lavfi", "-t", dur, "-i", "color=c=#0f172a:s=${W}x${H}:r=$fps"))
+                args.addAll(listOf("-f", "lavfi", "-t", dur, "-i", "color=c=0x0f172a:s=${W}x${H}:r=$fps"))
             }
             val hasAudio = !seg.audioPath.isNullOrBlank() && File(seg.audioPath).exists()
             if (hasAudio) {
@@ -331,10 +356,10 @@ class RenderEngine(
             if (pipIdx != null) {
                 val pBox = OverlayGenerator.getTalkPipBox(W, H)
                 fc.append("[$pipIdx:v]scale=${pBox.w}:${pBox.h}:force_original_aspect_ratio=increase,crop=${pBox.w}:${pBox.h},setsar=1[pip];")
-                fc.append("[tv][pip]overlay=${pBox.x}:${pBox.y}[tv2];")
-                fc.append("[tv2][2:v]overlay=0:0,format=yuv420p[vout];")
+                fc.append("[tv][pip]overlay=${pBox.x}:${pBox.y}:eof_action=repeat[tv2];")
+                fc.append("[tv2][2:v]overlay=0:0:eof_action=repeat,format=yuv420p[vout];")
             } else {
-                fc.append("[tv][2:v]overlay=0:0,format=yuv420p[vout];")
+                fc.append("[tv][2:v]overlay=0:0:eof_action=repeat,format=yuv420p[vout];")
             }
 
             val hVol = fmtD(settings.hostVolume.toDouble())
@@ -358,7 +383,7 @@ class RenderEngine(
                 "-g", (fps * 2).toString(),
                 "-pix_fmt", "yuv420p",
                 "-c:a", "aac", "-b:a", aBitrate, "-ar", "48000", "-ac", "2",
-                "-shortest", segOut.absolutePath
+                segOut.absolutePath
             )
         )
         return args.toTypedArray()
