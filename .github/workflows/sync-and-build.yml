@@ -4,13 +4,17 @@ on:
   workflow_dispatch:
     inputs:
       drive_file_id:
-        description: 'Google Drive File ID'
-        required: true
-        default: '1ARNmXUu0HSvdHaciRiudnmMJ63JR1jD3'
+        description: 'Google Drive File ID (optional if already synced)'
+        required: false
+        default: ''
       commit_message:
         description: 'Commit message'
+        required: false
+        default: 'Update AutoReact Studio Android'
+      release_tag:
+        description: 'Public Release Tag (e.g. v1.2.0)'
         required: true
-        default: 'Update AutoReact Studio Android v1.1'
+        default: 'v1.2.0'
 
 permissions:
   contents: write
@@ -22,14 +26,12 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Download ZIP from Google Drive
+      - name: Download ZIP from Google Drive (if provided)
+        if: ${{ inputs.drive_file_id != '' }}
         run: |
           FILE_ID="${{ inputs.drive_file_id }}"
           curl -fSL "https://drive.usercontent.google.com/download?id=${FILE_ID}&export=download&confirm=t" -o /tmp/update.zip
           unzip -t /tmp/update.zip
-
-      - name: Extract and commit code to main
-        run: |
           unzip -o /tmp/update.zip -x ".github/*" -d .
           git config user.name "AutoReact Studio Bot"
           git config user.email "actions@users.noreply.github.com"
@@ -65,6 +67,18 @@ jobs:
       - name: Upload Release APK Artifact
         uses: actions/upload-artifact@v4
         with:
-          name: AutoReact-Studio-v1.1-APK
+          name: AutoReact-Studio-${{ inputs.release_tag }}-APK
           path: app/build/outputs/apk/release/app-release.apk
           retention-days: 30
+
+      - name: Publish Public Direct APK Download (GitHub Release)
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          APK_NAME="AutoReact-Studio-${{ inputs.release_tag }}.apk"
+          cp app/build/outputs/apk/release/app-release.apk "$APK_NAME"
+          gh release delete "${{ inputs.release_tag }}" --yes || true
+          gh release create "${{ inputs.release_tag }}" \
+            "$APK_NAME" \
+            --title "AutoReact Studio ${{ inputs.release_tag }}" \
+            --notes "Signed Release APK for Android 12-16 (16KB aligned, Native FFmpeg 8.1.9 + Live Preview)"
